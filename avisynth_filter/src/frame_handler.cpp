@@ -30,7 +30,8 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
         return _nextSourceFrameNb <= _maxRequestedFrameNb;
     });
 
-    if (_isFlushing || _isStopping) {
+    // an upstream flush may be waiting for a format change that was just abandoned in its favor, see ChangeOutputFormat()
+    if (_isFlushing || _isStopping || _filter._pendingUpstreamFlushes > 0) {
         Environment::GetInstance().Log(L"Reject input sample due to flush or stop");
         return S_FALSE;
     }

@@ -295,6 +295,14 @@ auto CSynthFilter::CompleteConnect(PIN_DIRECTION direction, IPin *pReceivePin) -
 
 auto CSynthFilter::StartStreaming() -> HRESULT {
     AuxFrameServer::GetInstance().ReloadScript(m_pInput->CurrentMediaType(), true);
+    return ResumeStreaming();
+}
+
+/*
+ * StartStreaming() without reloading the script in the auxiliary frameserver.
+ * Used when a format change is abandoned right after the script was reloaded for the current input media type.
+ */
+auto CSynthFilter::ResumeStreaming() -> HRESULT {
     _inputVideoFormat = Format::GetVideoFormat(m_pInput->CurrentMediaType(), &AuxFrameServer::GetInstance());
     _outputVideoFormat = Format::GetVideoFormat(m_pOutput->CurrentMediaType(), &AuxFrameServer::GetInstance());
 
@@ -369,6 +377,13 @@ auto CSynthFilter::Receive(IMediaSample *pSample) -> HRESULT {
 
 auto CSynthFilter::BeginFlush() -> HRESULT {
     if (IsActive()) {
+        // counted until the flush is in effect, see ChangeOutputFormat()
+        struct PendingFlushGuard {
+            std::atomic<int> &counter;
+            explicit PendingFlushGuard(std::atomic<int> &c) : counter(c) { counter += 1; }
+            ~PendingFlushGuard() { counter -= 1; }
+        } pendingFlushGuard(_pendingUpstreamFlushes);
+
         frameHandler->BeginFlush();
     }
 
