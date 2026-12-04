@@ -94,6 +94,9 @@ auto FrameHandler::ChangeOutputFormat() -> bool {
                                    _filter._inputVideoFormat.bmi.biWidth,
                                    _filter._inputVideoFormat.bmi.biHeight);
 
+    const bool requestedInputMediaTypeChange = _filter._isInputMediaTypeChanged;
+    const bool requestedScriptReload = _filter._needReloadScript;
+
     _filter.StopStreaming();
 
     _filter._isInputMediaTypeChanged = false;
@@ -102,13 +105,44 @@ auto FrameHandler::ChangeOutputFormat() -> bool {
     AuxFrameServer::GetInstance().ReloadScript(_filter.m_pInput->CurrentMediaType(), true);
     auto potentialOutputMediaTypes = _filter.InputToOutputMediaType(&_filter.m_pInput->CurrentMediaType());
 
-    if (const auto newOutputMediaTypeIter = std::ranges::find_if(potentialOutputMediaTypes,
-        [this](const CMediaType &outputMediaType) -> bool {
+    /*
+     * Step aside for an upstream flush (e.g. seeking) that arrived while the script was reloading.
+     * Such flush waits in BeginFlush() for our flush to end, possibly while holding a lock that the downstream needs in ReceiveConnection() (issue #108).
+     * End our flush without reconnecting, and restore the request so that the format change is redone with the first input sample after that flush.
+     */
+    bool isPostponed = false;
+    const auto PostponeForUpstreamFlush = [this, &isPostponed, requestedInputMediaTypeChange, requestedScriptReload]() -> bool {
+        if (_filter._pendingUpstreamFlushes == 0) {
+            return false;
+        }
+
+        Environment::GetInstance().Log(L"Flush requested by upstream during format change, postpone reconnection: pending flushes %d",
+                                       _filter._pendingUpstreamFlushes.load());
+
+        if (requestedInputMediaTypeChange) {
+            _filter._isInputMediaTypeChanged = true;
+        }
+        if (requestedScriptReload) {
+            _filter._needReloadScript = true;
+        }
+
+        _filter.ResumeStreaming();
+        isPostponed = true;
+        return true;
+    };
+
+    const auto newOutputMediaTypeIter = std::ranges::find_if(potentialOutputMediaTypes,
+        [this, &isPostponed, &PostponeForUpstreamFlush](const CMediaType &outputMediaType) -> bool {
             /*
              * "QueryAccept (Downstream)" forces the downstream to use the new output media type as-is, which may lead to wrong rendering result
              * "ReceiveConnection" allows downstream to counter-propose suitable media type for the connection
              * after ReceiveConnection(), the next output sample should carry the new output media type, which is handled in PrepareOutputSample()
              */
+
+            // checked again before each attempt, since each one may take a while
+            if (isPostponed || PostponeForUpstreamFlush()) {
+                return true;
+            }
 
             const bool result = SUCCEEDED(_filter.m_pOutput->GetConnected()->ReceiveConnection(_filter.m_pOutput, &outputMediaType));
             Environment::GetInstance().Log(L"Attempt to reconnect output pin with media type: output %ls result %d",
@@ -122,7 +156,12 @@ auto FrameHandler::ChangeOutputFormat() -> bool {
 
             return result;
         });
-        newOutputMediaTypeIter == potentialOutputMediaTypes.end()) {
+
+    if (isPostponed) {
+        return false;
+    }
+
+    if (newOutputMediaTypeIter == potentialOutputMediaTypes.end()) {
         Environment::GetInstance().Log(L"Downstream does not accept any of the new output media types");
         _filter.AbortPlayback(VFW_E_TYPE_NOT_ACCEPTED);
         return false;

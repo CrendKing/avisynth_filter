@@ -90,6 +90,7 @@ private:
     static inline int _numFilterInstances = 0;
 
     auto TraverseFiltersInGraph() -> void;
+    auto ResumeStreaming() -> HRESULT;
 
     std::unique_ptr<RemoteControl> _remoteControl = std::make_unique<RemoteControl>(*this);
 
@@ -103,6 +104,10 @@ private:
 
     bool _isInputMediaTypeChanged = false;
     bool _needReloadScript = false;
+
+    // number of upstream flushes (e.g. seeking) that have entered BeginFlush() but are not yet in effect
+    // a format change in progress on the streaming thread steps aside for them (issue #108)
+    std::atomic<int> _pendingUpstreamFlushes = 0;
 
     std::filesystem::path _videoSourcePath;
     std::vector<std::wstring> _videoFilterNames;
